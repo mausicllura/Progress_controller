@@ -76,12 +76,19 @@ jobs:
       - name: Build debug APK
         working-directory: ${{ steps.unpack.outputs.dir }}
         run: |
+          set +e
           if [ -f gradlew ]; then
             chmod +x gradlew
-            ./gradlew assembleDebug --stacktrace
+            ./gradlew assembleDebug > "$RUNNER_TEMP/build.log" 2>&1
           else
-            gradle assembleDebug --stacktrace
+            gradle assembleDebug > "$RUNNER_TEMP/build.log" 2>&1
           fi
+          CODE=$?
+          if [ $CODE -ne 0 ]; then
+            echo "===== ОШИБКИ СБОРКИ ====="
+            grep -E "^e: |error:|What went wrong" -A4 "$RUNNER_TEMP/build.log" | head -60
+          fi
+          exit $CODE
 
       - name: Collect APK
         id: apk
