@@ -1,0 +1,117 @@
+name: Build APK from ZIP
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'zips/**'
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Путь к zip в репозитории (пусто = самый свежий из zips/)'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick ZIP
+        id: pick
+        env:
+          INPUT_ZIP: ${{ github.event.inputs.zip_path }}
+        run: |
+          set -e
+          ZIP="$INPUT_ZIP"
+          if [ -z "$ZIP" ]; then
+            ZIP=$(git ls-files 'zips/*.zip' | while read -r f; do
+              echo "$(git log -1 --format=%ct -- "$f") $f"
+            done | sort -n | tail -1 | cut -d' ' -f2-)
+          fi
+          if [ -z "$ZIP" ] || [ ! -f "$ZIP" ]; then
+            echo "::error::ZIP не найден. Положите архив в папку zips/"
+            exit 1
+          fi
+          echo "Используется архив: $ZIP"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$ZIP" .zip)" >> "$GITHUB_OUTPUT"
+
+      - name: Unpack ZIP
+        id: unpack
+        env:
+          ZIP: ${{ steps.pick.outputs.zip }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/src"
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/src"
+          SETTINGS=$(find "$RUNNER_TEMP/src" -maxdepth 3 \
+            \( -name settings.gradle.kts -o -name settings.gradle \) \
+            -not -path '*/__MACOSX/*' | head -1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::В архиве не найден settings.gradle(.kts). Это точно Android-проект?"
+            exit 1
+          fi
+          DIR=$(dirname "$SETTINGS")
+          echo "Проект найден в: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        working-directory: ${{ steps.unpack.outputs.dir }}
+        run: |
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --stacktrace
+          else
+            gradle assembleDebug --stacktrace
+          fi
+
+      - name: Collect APK
+        id: apk
+        env:
+          PROJECT_DIR: ${{ steps.unpack.outputs.dir }}
+          NAME: ${{ steps.pick.outputs.name }}
+        run: |
+          set -e
+          APK=$(find "$PROJECT_DIR" -path '*/build/outputs/apk/debug/*.apk' | head -1)
+          if [ -z "$APK" ]; then
+            echo "::error::APK не найден после сборки"
+            exit 1
+          fi
+          cp "$APK" "$GITHUB_WORKSPACE/$NAME.apk"
+          echo "file=$NAME.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pick.outputs.name }}-apk
+          path: ${{ steps.apk.outputs.file }}
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: ${{ steps.pick.outputs.name }} (сборка ${{ github.run_number }})
+          body: |
+            Установочный файл для Android: **${{ steps.apk.outputs.file }}**.
+            Собран из архива `${{ steps.pick.outputs.zip }}`.
+            Скачайте на телефон, откройте и разрешите установку из неизвестных источников.
+          files: ${{ steps.apk.outputs.file }}
+          make_latest: true
